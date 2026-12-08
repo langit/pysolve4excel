@@ -13,12 +13,19 @@ Fixes vs. the previous version
      a list-of-lists to its parser, so range names were never substituted);
    * whole column/row names (Production!$G:$J, what-if table leftovers) and
      #REF! names are dropped instead of being expanded to 1,048,576 rows.
-3. '$' absolute-reference markers are removed (xlcalculator looks up
+3. Defined names are resolved with Excel's scoping rules: a sheet-local
+   name shadows the workbook-level name of the same spelling.  A single flat
+   lookup makes Future!B56 use Production!AllNewPrices, which turned a
+   bilinear model into a "linear" one and sent MILP to a garbage solution.
+   '$' absolute-reference markers are removed (xlcalculator looks up
    "Sheet1!$B$28" literally and returns a blank cell).
 4. OFFSET() is resolved to a direct reference where the offset is a constant.
 5. SUMPRODUCT/MMULT are reimplemented (xlcalculator's SUMPRODUCT misaligns
    arrays that share column labels).
-6. The model is evaluated in dependency order once per trial point instead of
+6. The linear/MILP branch is guarded: the MILP point is only accepted if it
+   is feasible and no worse than the (feasible) starting point; otherwise the
+   NLP path runs.
+7. The model is evaluated in dependency order once per trial point instead of
    re-walking the graph for every objective/constraint cell (~20 ms instead of
    several seconds per point).
 """
@@ -128,11 +135,17 @@ def _install_patches():
                 cell.defined_names.append(name)
 
     def build_code(self):
-        names = {n: _name_address(d) for n, d in self.defined_names.items()}
+        # Name lookup is per-sheet: a sheet-local name shadows the workbook
+        # name of the same spelling (Excel scoping rules).  A single flat
+        # dict would give e.g. Production!AllNewPrices inside Future!B56.
+        sheet_maps = getattr(self, "sheet_name_maps", None)
+        fallback = {n: _name_address(d) for n, d in self.defined_names.items()}
         for address in self.cells:
             formula = self.cells[address].formula
             if formula is None:
                 continue
+            names = fallback if sheet_maps is None else \
+                sheet_maps.get(formula.sheet_name, fallback)
             formula.formula = _strip_dollars(formula.formula)
             terms = []
             for token in xlparser.FormulaParser().tokenize(formula.formula):
@@ -299,7 +312,6 @@ def resolve_offset_formulas(model, values):
 # ---------------------------------------------------------------------------
 
 OBJ_KEYS = ("solver_opt", "solver_obj", "solver_obj_cell", "solver_set_cell")
-TOL = 1e-6
 
 
 def expand_range(ref, default_sh):
@@ -307,28 +319,17 @@ def expand_range(ref, default_sh):
     c1, r1, c2, r2 = range_boundaries(rng.replace("$", ""))
     return [f"{sh}!{get_column_letter(c)}{r}" for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
 
-def choose_model(models):
-    if len(models)==1: return next(iter(models))
-    idx = input(f'''Found models on the following worksheets:
-{'\n'.join(f'{i}. {sht}' for i, sht in enumerate(models, start=1))}
-Choose one to optimize [1-{len(models)}]: ''').strip()
-    try: idx = int(idx)
-    except: return
-    for i, t in enumerate(models, start=1):
-        if i == idx: return t
 
 def parse_solver(wb, sheet=None):
     models = {ws.title: {n.lower(): d.attr_text for n, d in ws.defined_names.items() if n.lower().startswith("solver_")}
               for ws in wb.worksheets}
-    models = {k : v for k, v in models.items() if any(o in v for o in OBJ_KEYS)}
+    models = {k: v for k, v in models.items() if any(o in v for o in OBJ_KEYS)}
     if not models:
         raise ValueError("No Solver metadata found. Click Solve/Save in Excel first.")
-
-    if sheet: sheet = sheet.lower()
-    sh = next((t for t in models if t.lower() == sheet), 
-        wb.active.title if wb.active.title in models else None)
-    while sh is None: sh = choose_model(models)
-
+    sh = next((t for t in models if sheet and t.lower() == sheet.lower()), None) if sheet else (
+        wb.active.title if wb.active.title in models else next(iter(models))
+    )
+    print('Solving model on this worksheet:', sh)
     raw = models[sh]
     names = {**{n.lower(): d.attr_text for n, d in wb.defined_names.items()},
              **{n.lower(): d.attr_text for n, d in wb[sh].defined_names.items()}}
@@ -434,12 +435,47 @@ def _cell_values(path):
             if c.value is not None}
 
 
+def _sheet_name_maps(book):
+    """{sheet: {name: address}} honouring Excel's local-shadows-global scoping."""
+    ref_re = re.compile(r"^(?:'[^']+'|[^'!]+)!\$?[A-Z]{1,3}\$?\d+"
+                        r"(?::\$?[A-Z]{1,3}\$?\d+)?$")
+
+    def clean(defn):
+        value = (defn.value or "").strip()
+        if defn.hidden is not None or not value or value == "#REF!":
+            return None
+        value = value.replace("$", "")
+        # Named constants / formulas must not be textually substituted.
+        return value if ref_re.match(value) else None
+
+    glob = {}
+    for name, defn in book.defined_names.items():
+        value = clean(defn)
+        if value is not None:
+            glob[name] = value
+
+    maps = {}
+    for ws in book.worksheets:
+        local = dict(glob)
+        try:
+            items = list(ws.defined_names.items())
+        except AttributeError:                         # very old openpyxl
+            items = []
+        for name, defn in items:
+            value = clean(defn)
+            if value is not None:
+                local[name] = value
+        maps[ws.title] = local
+    return maps
+
+
 def _build_model(path):
     compiler = ModelCompiler()
     archive = _Reader(str(path))
     archive.read()
     compiler.parse_archive(archive)
     model = compiler.model
+    model.sheet_name_maps = _sheet_name_maps(archive.book)
     resolve_offset_formulas(model, _cell_values(path))
     model.build_code()
     model.ranges.clear()
@@ -522,9 +558,17 @@ def solve_excel(path, mode="auto", sheet=None):
         if mode == "linear":
             is_linear = True
         elif not nonsmooth:
-            xp = x0 * 1.7 + 0.5
-            fp, _ = fd_jac_raw(xp)
-            is_linear = np.allclose(fp, J @ xp + d, rtol=1e-6, atol=1e-3)
+            # Probe away from x0 (1.7*x0+0.5 alone is useless when x0 is ~0)
+            probes = [x0 * 1.7 + 0.5]
+            rng_l = np.random.default_rng(11)
+            span = max(1.0, float(np.abs(x0).max()))
+            probes.append(x0 + rng_l.uniform(0.2, 1.0, size=n) * span)
+            is_linear = True
+            for probe in probes:
+                fp, _ = fd_jac_raw(probe)
+                if not np.allclose(fp, J @ probe + d, rtol=1e-6, atol=1e-3):
+                    is_linear = False
+                    break
 
     x_best = None
     if is_linear:
@@ -537,8 +581,17 @@ def solve_excel(path, mode="auto", sheet=None):
                    bounds=Bounds(lb, ub),
                    constraints=LinearConstraint(np.array(A), bl, bu) if C else None)
         if res.x is not None and violation(res.x) <= tol:
-            x_best = res.x
-            print("Linear model: MILP succeeded.")
+            # A linearisation can be wrong; never accept a "solution" that is
+            # worse than the starting point that is already feasible.
+            obj_milp = vals(res.x)[0]
+            obj_x0 = vals(x0)[0]
+            gain = sign * (obj_milp - obj_x0)
+            if gain < -1e-6 * max(1.0, abs(obj_x0)):
+                print(f"MILP result rejected (objective {obj_milp:.4f} "
+                      f"< start {obj_x0:.4f}); falling back to NLP.")
+            else:
+                x_best = res.x
+                print("Linear model: MILP succeeded.")
 
     # ---- NLP path -------------------------------------------------------
     if x_best is None:
