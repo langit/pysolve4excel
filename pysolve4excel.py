@@ -1,28 +1,39 @@
-"""Solve an Excel Solver model using `xlcalculator`, `openpyxl`, and `scipy`.
+"""Solve an Excel Solver model using `formulas`, `openpyxl`, and `scipy`.
 
-Fixes vs. the previous version
-------------------------------
-1. No more "save the workbook with openpyxl and reload it" step.  That
-   round-trip silently dropped cells that only exist as empty placeholders,
-   so xlcalculator raised KeyError: 'Production!J58' while linking a defined
-   name.  The workbook is now handed to xlcalculator untouched.
-2. Defined names are repaired instead of being text-substituted:
-   * sheet-local names (e.g. Production!AllNewPrices) are loaded too,
-     xlcalculator only reads workbook-level names;
-   * names that point at *ranges* are resolved correctly (xlcalculator passes
-     a list-of-lists to its parser, so range names were never substituted);
-   * whole column/row names (Production!$G:$J, what-if table leftovers) and
-     #REF! names are dropped instead of being expanded to 1,048,576 rows.
-3. Defined names are resolved with Excel's scoping rules: a sheet-local
-   name shadows the workbook-level name of the same spelling.  A single flat
-   lookup makes Future!B56 use Production!AllNewPrices, which turned a
-   bilinear model into a "linear" one and sent MILP to a garbage solution.
-   '$' absolute-reference markers are removed (xlcalculator looks up
-   "Sheet1!$B$28" literally and returns a blank cell).
-4. OFFSET() is resolved to a direct reference where the offset is a constant.
-5. SUMPRODUCT/MMULT are reimplemented (xlcalculator's SUMPRODUCT misaligns
-   arrays that share column labels).
-6. Algorithm selection (in order):
+Evaluation backend
+------------------
+Formula evaluation is delegated to `formulas` (a formula engine that builds a
+dependency graph for the workbook).  It replaces the previous `xlcalculator`
+backend together with all of its workarounds:
+
+* defined names keep Excel's scoping rules (a sheet-local name shadows the
+  global one), and range names, `$`-absolute references and SUMPRODUCT/MMULT
+  are handled natively;
+* `formulas` still ignores *sheet-local* defined names and has no `OFFSET()`,
+  so `_prepare_workbook()` evaluates a temporary copy in which those two are
+  folded into plain references.  The file you pass in is never modified, and
+  the saved result comes from the original workbook;
+* evaluation runs through a compiled `formulas` pipe (`ExcelModel.compile`),
+  which costs one graph pass per trial point (~0.1 s on a 66-variable model).
+
+Custom functions: `formulas` resolves every function name through a flat
+name -> callable table (`formulas.get_functions()`), so a workbook that calls
+an add-in UDF can be solved by putting that callable in `CUSTOM_FUNCTIONS`
+below (or by passing `functions={...}` to `solve_excel`).  Tested with
+formulas 1.3.3 and 1.3.4.
+
+Solver
+------
+1. Solver metadata (`solver_adj`, `solver_lhs*`, ...) is read from the
+   workbook's defined names with openpyxl, exactly as Excel stores it.
+2. Decision (changing) cells may themselves contain formulas, e.g.
+   B13 = MIN(B25,B35).  Their value in the saved workbook is the starting
+   point; afterwards they are frozen: the optimiser supplies their value and
+   the formula is never re-evaluated.  The solved number replaces the formula
+   in the saved workbook (same as Excel's Solver).
+3. One `formulas` pass yields the objective and every constraint residual at a
+   trial point, so a finite-difference gradient costs one pass per variable.
+4. Algorithm selection (in order):
      * affine model                      -> LP/MILP (scipy.optimize.milp)
      * affine constraints, NLP objective -> successive linear programming:
        each iteration solves a linear program - objective gradient, linearised
@@ -35,198 +46,187 @@ Fixes vs. the previous version
    SLSQP as a warm start (disable with --slp-only, tune with --slp-iters N).
    The MILP branch is guarded: the MILP point is only accepted if it is
    feasible and no worse than the (feasible) starting point.
-6b. Decision (changing) cells may themselves contain formulas, e.g.
-   B13 = MIN(B25,B35).  They are evaluated once so the workbook supplies the
-   starting point, then frozen: the optimiser overwrites them and they are
-   never recomputed from their formula.  The solved number replaces the
-   formula in the saved workbook (same as Excel's Solver).
-7. The model is evaluated in dependency order once per trial point instead of
-   re-walking the graph for every objective/constraint cell (~20 ms instead of
-   several seconds per point).
 """
 try:
-    import numpy as np, openpyxl
+    import numpy as np, openpyxl, formulas
     from openpyxl.utils import get_column_letter, range_boundaries
+    from openpyxl.worksheet.formula import ArrayFormula
+    from formulas.ranges import Ranges as _Ranges
     from scipy.optimize import Bounds, LinearConstraint, milp, minimize
-    from xlcalculator import Evaluator, ModelCompiler, model as xlmodel, parser as xlparser, reader as xlreader, xltypes
-    from xlcalculator.xlfunctions import xl, func_xltypes, xlerrors
 except ImportError:
-    input('''This program requires openpyxl and scipy.
+    input('''This program requires openpyxl, scipy and formulas.
 Install them by running this command:
 
-    pip install openpyxl scipy xlcalculator
+    pip install openpyxl scipy formulas
 
 Press Enter key to exit...''')
     exit()
 
-import sys, re
+import os, sys, re, tempfile, atexit
 from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
-# 1. Functions xlcalculator is missing / gets wrong
+# 1. Custom Excel functions
 # ---------------------------------------------------------------------------
 
-@xl.register()
-def MMULT(a, b):
-    """Dot product of two equal-length ranges (all this workbook needs)."""
-    def flat(v):
-        if hasattr(v, "flat"):
-            return np.array([float(x) for x in v.flat], dtype=float)
-        if hasattr(v, "tolist"):
-            return np.array(v.tolist(), dtype=float).ravel()
-        return np.array([float(v)], dtype=float)
-
-    va, vb = flat(a), flat(b)
-    if va.size != vb.size:
-        return xlerrors.ValueExcelError("#VALUE!")
-    return func_xltypes.Number(float(np.dot(va, vb)))
-
-
-@xl.register("SUMPRODUCT")
-def SUMPRODUCT(*arrays):
-    """Excel SUMPRODUCT (element-wise product, then sum)."""
-    mats = []
-    for a in arrays:
-        arr = np.array(getattr(a, "values", a), dtype=float)
-        if arr.ndim == 0:
-            arr = arr.reshape(1, 1)
-        elif arr.ndim == 1:
-            arr = arr.reshape(1, -1)
-        mats.append(arr)
-    shape = mats[0].shape
-    for arr in mats:
-        if arr.shape != shape and arr.size != 1:
-            return xlerrors.ValueExcelError("#VALUE!")
-    total = np.ones(shape)
-    for arr in mats:
-        total = total * arr
-    return func_xltypes.Number(float(total.sum()))
+#: Excel functions that `formulas` does not provide, typically UDFs coming
+#: from an Excel add-in.  Keys are the names used in the workbook's formulas,
+#: values are plain callables; `formulas` passes the already-evaluated
+#: arguments, so a range arrives as a numpy array.
+#:
+#: Example::
+#:
+#:     def margin(price, cost):
+#:         price, cost = np.asarray(price, float), np.asarray(cost, float)
+#:         return (price - cost) / price
+#:
+#:     CUSTOM_FUNCTIONS = {"MARGIN": margin}
+CUSTOM_FUNCTIONS = {}
 
 
-# ---------------------------------------------------------------------------
-# 2. xlcalculator compatibility patches
-# ---------------------------------------------------------------------------
+def register_functions(functions=None):
+    """Install `CUSTOM_FUNCTIONS` (plus `functions`) into formulas' table.
 
-_MAX_RANGE_CELLS = 20000
+    `formulas` resolves every function through a flat name -> callable table,
+    so adding an entry is all it takes for the parser to accept a workbook
+    that calls an otherwise unknown (e.g. add-in) function.
 
-
-def _install_patches():
-    def _name_address(defn):
-        if isinstance(defn, xltypes.XLCell):
-            return defn.address
-        cells = defn.cells
-        return (f"{defn.sheet}!{cells[0][0].split('!', 1)[1]}:"
-                f"{cells[-1][-1].split('!', 1)[1]}")
-
-    def build_defined_names(self):
-        for name in list(self.defined_names):
-            addr = str(self.defined_names[name]).replace("$", "").strip()
-            if "!" not in addr:                       # constant, #REF!, ...
-                del self.defined_names[name]
-                continue
-            rng = addr.split("!", 1)[1]
-            if re.fullmatch(r"[A-Z]+:[A-Z]+|\d+:\d+", rng):   # whole col/row
-                del self.defined_names[name]
-                continue
-            try:
-                c1, r1, c2, r2 = range_boundaries(rng)
-            except ValueError:
-                del self.defined_names[name]
-                continue
-            if (c2 - c1 + 1) * (r2 - r1 + 1) > _MAX_RANGE_CELLS:
-                del self.defined_names[name]
-                continue
-            if ":" not in addr:
-                if addr not in self.model.cells:
-                    del self.defined_names[name]
-                    continue
-                self.model.defined_names[name] = self.model.cells[addr]
-            else:
-                self.model.defined_names[name] = xltypes.XLRange(addr, name=name)
-                self.model.ranges[addr] = self.model.defined_names[name]
-
-    def link_cells_to_defined_names(self):
-        for name in self.model.defined_names:
-            defn = self.model.defined_names[name]
-            addresses = ([defn.address] if isinstance(defn, xltypes.XLCell)
-                         else [c for column in defn.cells for c in column])
-            for address in addresses:
-                cell = self.model.cells.get(address)
-                if cell is None:                       # cell absent from the XML
-                    cell = xltypes.XLCell(address, "")
-                    self.model.cells[address] = cell
-                cell.defined_names.append(name)
-
-    def build_code(self):
-        # Name lookup is per-sheet: a sheet-local name shadows the workbook
-        # name of the same spelling (Excel scoping rules).  A single flat
-        # dict would give e.g. Production!AllNewPrices inside Future!B56.
-        sheet_maps = getattr(self, "sheet_name_maps", None)
-        fallback = {n: _name_address(d) for n, d in self.defined_names.items()}
-        for address in self.cells:
-            formula = self.cells[address].formula
-            if formula is None:
-                continue
-            names = fallback if sheet_maps is None else \
-                sheet_maps.get(formula.sheet_name, fallback)
-            formula.formula = _strip_dollars(formula.formula)
-            terms = []
-            for token in xlparser.FormulaParser().tokenize(formula.formula):
-                if token.ttype == "operand" and token.tsubtype == "range":
-                    term = names.get(token.tvalue, token.tvalue)
-                    if "!" not in term:
-                        term = f"{formula.sheet_name}!{term}"
-                    if term not in terms:
-                        terms.append(term)
-            formula.terms = terms
-            formula.ast = xlparser.FormulaParser().parse(formula.formula, names)
-
-    xlmodel.ModelCompiler.build_defined_names = build_defined_names
-    xlmodel.ModelCompiler.link_cells_to_defined_names = link_cells_to_defined_names
-    xlmodel.Model.build_code = build_code
+    Releases differ in how the table is published: some export
+    `formulas.set_functions()`, newer ones hand out the live registry from
+    `get_functions()` so mutating it is enough.  Both are handled, and when
+    nothing is being added the library is left completely alone.
+    """
+    wanted = dict(CUSTOM_FUNCTIONS)
+    if functions:
+        wanted.update(functions)
+    if not wanted:
+        return None
+    table = formulas.get_functions()
+    try:
+        table.update(wanted)
+    except (AttributeError, TypeError):            # read-only mapping
+        table = dict(table)
+        table.update(wanted)
+    _publish_functions(table, wanted)
+    return table
 
 
-def _strip_dollars(formula):
-    """Remove absolute reference markers; xlcalculator looks cells up literally."""
-    out, quoted = [], None
-    for ch in formula:
-        if quoted:
-            out.append(ch)
-            if ch == quoted:
-                quoted = None
-        elif ch in "'\"":
-            quoted = ch
-            out.append(ch)
-        elif ch != "$":
-            out.append(ch)
-    return "".join(out)
+def _publish_functions(table, wanted):
+    """Write `table` back into `formulas`, if that is still needed."""
+    def visible():
+        funcs = formulas.get_functions()
+        return [name for name in wanted if name not in funcs]
 
-
-class _Reader(xlreader.Reader):
-    """Read sheet-local defined names as well as workbook-level ones."""
-
-    def read_defined_names(self, ignore_sheets=[], ignore_hidden=False):
-        names = super().read_defined_names(ignore_sheets, ignore_hidden)
-        for ws in self.book.worksheets:
-            if ws.title in ignore_sheets:
-                continue
-            try:
-                local = list(ws.defined_names.items())
-            except AttributeError:                     # very old openpyxl
-                continue
-            for name, defn in local:
-                value = (defn.value or "").strip()
-                if defn.hidden is None and value and value != "#REF!":
-                    names[name] = value
-        return names
+    # 1.3.x: get_functions() is lru_cached and returns the live table, so the
+    # update made by the caller already took effect.
+    if not visible():
+        return
+    owners = [formulas]
+    for name in ("functions", "functions.functions"):
+        try:
+            module = getattr(formulas, name, None)
+        except Exception:                      # lazy submodule import failed
+            module = None
+        if module is not None and module is not formulas:
+            owners.append(module)
+    for owner in owners:
+        setter = getattr(owner, "set_functions", None)
+        if callable(setter):
+            setter(table)
+            if not visible():
+                return
+    for owner in owners:
+        registry = getattr(owner, "FUNCTIONS", None)
+        if isinstance(registry, dict) and registry is not table:
+            registry.update(table)
+            if not visible():
+                return
+    raise RuntimeError(
+        "this build of formulas does not allow custom functions to be "
+        f"registered (missing: {', '.join(sorted(visible()))})")
 
 
 # ---------------------------------------------------------------------------
-# 3. OFFSET(...) -> direct cell reference
+# 2. Workbook access through `formulas`
 # ---------------------------------------------------------------------------
 
-_REF_RE = re.compile(r"(?:(?:'[^']+'|[A-Za-z_][\w.]*)!)?\$?[A-Z]{1,3}\$?\d+")
+_NODE_RE = re.compile(
+    r"^'?\[[^\]]+\](?P<sheet>(?:[^']|'')+)'?!\$?"
+    r"(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)"
+    r"(?::\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+))?$")
+
+_LOCAL_REF = re.compile(
+    r"^(?:(?:'(?P<quoted>(?:[^']|'')+)'|(?P<plain>[^'!]+))!)?"
+    r"\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)"
+    r"(?::\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+))?$")
+
+
+def _scalar(value):
+    """Unwrap a formulas/schedula value to a float."""
+    for _ in range(3):
+        if isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        else:
+            break
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float, np.number)):
+        return float(value)
+
+    # formulas.ranges.Ranges: the numbers live in its .value ndarray; empty
+    # cells carry schedula's `empty` token, which is not numeric.
+    wrapped = getattr(value, "value", None)
+    if isinstance(wrapped, np.ndarray):
+        return _scalar(wrapped)
+
+    if isinstance(value, np.ndarray):
+        flat = value.ravel()
+        return _scalar(flat[0]) if flat.size else 0.0
+    if isinstance(value, (str, bytes)):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+    values = getattr(value, "values", None)          # pandas object
+    if isinstance(values, np.ndarray):
+        return _scalar(np.asarray(values))
+    return 0.0
+
+
+def _local_name_refs(ws):
+    """{name: reference} for the sheet-local defined names of `ws`."""
+    refs = {}
+    try:
+        items = list(ws.defined_names.items())
+    except AttributeError:                         # very old openpyxl
+        return refs
+    for name, defn in items:
+        match = _LOCAL_REF.match((defn.attr_text or "").strip())
+        if not match:
+            continue            # constants / formulas are left for formulas.py
+        ref = f"{match.group('c1')}{match.group('r1')}"
+        if match.group("c2"):
+            ref += f":{match.group('c2')}{match.group('r2')}"
+        sheet = match.group("quoted") or match.group("plain")
+        if sheet and sheet.replace("''", "'").lower() != ws.title.lower():
+            ref = "'" + sheet.replace("'", "''") + "'!" + ref
+        refs[name] = ref
+    return refs
+
+
+def _quiet_remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+_OFFSET_REF = re.compile(
+    r"(?:(?:'(?P<quoted>[^']+)'|(?P<plain>[A-Za-z_][\w.]*))!)?"
+    r"\$?(?P<c>[A-Z]{1,3})\$?(?P<r>\d+)")
 
 
 def _split_args(text):
@@ -272,8 +272,8 @@ def _find_calls(text, func):
             i += 1
 
 
-def _static_value(expr, sheet, values):
-    """Evaluate a tiny arithmetic expression built from constants and cells."""
+def _constant_value(expr, sheet, values):
+    """Evaluate an offset argument made of numbers and constant cells."""
     def repl(match):
         ref = match.group(0).replace("$", "")
         ref_sheet, coord = ref.split("!", 1) if "!" in ref else (sheet, ref)
@@ -282,57 +282,212 @@ def _static_value(expr, sheet, values):
             raise ValueError(f"non-constant reference {ref}")
         return repr(float(value))
 
-    text = _REF_RE.sub(repl, expr)
+    text = _OFFSET_REF.sub(repl, expr)
     text = re.sub(r"\bMOD\s*\(", "mod(", text, flags=re.I)
     if not re.fullmatch(r"(?:mod|[0-9eE+\-*/(),.%\s])+", text):
         raise ValueError(f"unsupported expression {expr}")
     return eval(text, {"__builtins__": {}}, {"mod": lambda a, b: a % b})
 
 
-def resolve_offset_formulas(model, values):
-    """Replace OFFSET(anchor, rows, cols[, h, w]) with a direct reference."""
-    done = 0
-    for address, cell in model.cells.items():
-        formula = cell.formula
-        if formula is None or "OFFSET" not in formula.formula.upper():
-            continue
-        sheet = address.split("!", 1)[0]
-        text = formula.formula
-        while True:
-            spans = [s for s in _find_calls(text, "OFFSET")]
-            if not spans:
-                break
-            start, end, body = spans[0]
-            args = _split_args(body)
+def _resolve_offsets(text, sheet, values):
+    """Fold OFFSET(anchor, rows, cols[, h, w]) into a direct reference.
+
+    `formulas` implements no OFFSET, so such a cell compiles to #NAME? and
+    poisons everything downstream.  Only offsets that are constant at load
+    time can be folded: the shift arguments must be numbers or arithmetic over
+    cells whose cached value is a number.
+    """
+    while True:
+        span = next(_find_calls(text, "OFFSET"), None)
+        if span is None:
+            return text
+        start, end, body = span
+        args = _split_args(body)
+        try:
+            anchor = args[0].strip()
+            match = _OFFSET_REF.fullmatch(anchor)
+            if match is None or not args[1].strip() or not args[2].strip():
+                return text
+            a_sheet = match.group("quoted") or match.group("plain") or sheet
+            c0, r0, _, _ = range_boundaries(
+                f"{match.group('c')}{match.group('r')}")
+            rows = int(round(_constant_value(args[1], sheet, values)))
+            cols = int(round(_constant_value(args[2], sheet, values)))
+            height = (int(round(_constant_value(args[3], sheet, values)))
+                      if len(args) > 3 and args[3].strip() else 1)
+            width = (int(round(_constant_value(args[4], sheet, values)))
+                     if len(args) > 4 and args[4].strip() else 1)
+        except (ValueError, KeyError, IndexError, TypeError):
+            return text
+        row, col = r0 + rows, c0 + cols
+        if row < 1 or col < 1 or height < 1 or width < 1:
+            return text
+        ref = f"{get_column_letter(col)}{row}"
+        if height > 1 or width > 1:
+            ref += f":{get_column_letter(col + width - 1)}{row + height - 1}"
+        if a_sheet.replace("''", "'").lower() != sheet.lower():
+            ref = "'" + a_sheet.replace("'", "''") + "'!" + ref
+        text = text[:start] + ref + text[end:]
+
+
+def _cached_values(path):
+    """Numeric cell values as stored in the file (Excel's last calculation)."""
+    wb = openpyxl.load_workbook(path, data_only=True)
+    return {(ws.title.upper(), c.coordinate.upper()): c.value
+            for ws in wb.worksheets for row in ws.iter_rows() for c in row
+            if isinstance(c.value, (int, float)) and not isinstance(c.value, bool)}
+
+
+def _prepare_workbook(path):
+    """Copy `path` into a form `formulas` can evaluate correctly.
+
+    Two rewrites are needed, both purely textual and both scoped to the sheet
+    the formula lives on:
+
+    1. sheet-local defined names become their ranges (`formulas` registers
+       only workbook-level names, see ExcelModel.add_references);
+    2. OFFSET() with constant arguments becomes a direct reference
+       (`formulas` has no OFFSET at all, such cells become #NAME?).
+
+    Returns the temporary file path, or None when nothing had to change.
+    """
+    wb = openpyxl.load_workbook(path)
+    values = None
+    changed = 0
+    for ws in wb.worksheets:
+        names = _local_name_refs(ws)
+        pattern = None
+        if names:
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9_.$])(" + "|".join(map(re.escape, names))
+                + r")(?![A-Za-z0-9_.(])", re.I)
+            lookup = {name.lower(): ref for name, ref in names.items()}
+
+            def substitute(match):
+                return lookup.get(match.group(1).lower(), match.group(0))
+
+        for row in ws.iter_rows():
+            for cell in row:
+                value = cell.value
+                array = isinstance(value, ArrayFormula)
+                text = value.text if array else value
+                if not isinstance(text, str) or not text.startswith("="):
+                    continue
+                new = text
+                if pattern is not None:
+                    parts = new.split('"')   # odd slices are string literals
+                    for i in range(0, len(parts), 2):
+                        parts[i] = pattern.sub(substitute, parts[i])
+                    new = '"'.join(parts)
+                if "OFFSET" in new.upper():
+                    if values is None:
+                        values = _cached_values(path)
+                    new = _resolve_offsets(new, ws.title, values)
+                if new == text:
+                    continue
+                cell.value = (ArrayFormula(ref=value.ref, text=new)
+                              if array else new)
+                changed += 1
+    if not changed:
+        return None
+    handle, tmp = tempfile.mkstemp(prefix="pysolve-", suffix=".xlsx")
+    os.close(handle)
+    wb.save(tmp)
+    atexit.register(_quiet_remove, tmp)
+    return tmp
+
+
+class Workbook:
+    """A workbook loaded by `formulas` with an address -> node-id index."""
+
+    def __init__(self, path, functions=None):
+        register_functions(functions)
+        self.path = Path(path)
+        source = _prepare_workbook(path) or str(path)
+        self.xl = formulas.ExcelModel().loads(str(source)).finish()
+        if source != str(path):
+            _quiet_remove(source)      # formulas read it eagerly; keep tidy
+        cells = getattr(self.xl, "cells", None)
+        if not cells and getattr(self.xl, "model", None) is not None:
+            cells = getattr(self.xl.model, "cells", {})
+        self.nodes = {}
+        for key in cells:
+            text = key[0] if isinstance(key, tuple) else key
+            match = _NODE_RE.match(str(text))
+            if match and not match.group("c2"):        # single cells only
+                self.nodes[(match.group("sheet").replace("''", "'").upper(),
+                            f"{match.group('c1')}{match.group('r1')}")] = key
+        if not self.nodes:
+            raise ValueError(f"{path}: formulas could not read any cell")
+        self._pipes = {}
+
+    def node(self, address):
+        sheet, coord = address.split("!", 1)
+        key = (sheet.strip("'").upper(), coord.replace("$", "").upper())
+        try:
+            return self.nodes[key]
+        except KeyError:
+            raise KeyError(f"{address} is not a cell of {self.path.name}")
+
+    @staticmethod
+    def _lookup(result, node):
+        if node in result:
+            return result[node]
+        text = str(node)
+        for key, value in result.items():
+            if str(key) == text or (isinstance(key, tuple) and str(key[0]) == text):
+                return value
+        raise KeyError(text)
+
+    def values(self, inputs, outputs):
+        """Evaluate `outputs` with `inputs` pinned, as {address: float}.
+
+        `inputs` maps "Sheet!A1" to a number.  Pinning a cell that carries a
+        formula overrides that formula for this evaluation: that is how the
+        frozen decision cells are fed to the model.
+        """
+        pinned = {self.node(a): float(v) for a, v in inputs.items()}
+        wanted = {a: self.node(a) for a in outputs}
+        try:
+            result = self.xl.calculate(inputs=pinned,
+                                       outputs=list(wanted.values()))
+        except TypeError:                      # older/newer keyword layout
+            result = self.xl.calculate(pinned, list(wanted.values()))
+        return {a: _scalar(self._lookup(result, node))
+                for a, node in wanted.items()}
+
+    def function(self, inputs, outputs):
+        """A compiled pipe: call it as ``pipe(*input_values)``.
+
+        It returns the output values in `outputs` order.  `None` is returned
+        when this formulas build cannot compile the graph; callers then fall
+        back to `values()`, which is correct but about ten times slower.
+        """
+        if not inputs:
+            return None
+        key = (tuple(inputs), tuple(outputs))
+        if key not in self._pipes:
             try:
-                anchor = args[0].strip().replace("$", "").strip("'")
-                a_sheet, a_coord = (anchor.split("!", 1) if "!" in anchor
-                                    else (sheet, anchor))
-                c0, r0, _, _ = range_boundaries(a_coord)
-                rows = int(round(_static_value(args[1], sheet, values)))
-                cols = int(round(_static_value(args[2], sheet, values)))
-                height = int(round(_static_value(args[3], sheet, values))) \
-                    if len(args) > 3 and args[3].strip() else 1
-                width = int(round(_static_value(args[4], sheet, values))) \
-                    if len(args) > 4 and args[4].strip() else 1
+                self._pipes[key] = self.xl.compile(
+                    inputs=[self.node(a) for a in inputs],
+                    outputs=[self.node(a) for a in outputs])
             except Exception:
-                break                                   # leave OFFSET as is
-            first = f"{get_column_letter(c0 + cols)}{r0 + rows}"
-            if height == 1 and width == 1:
-                ref = first if a_sheet.lower() == sheet.lower() else f"{a_sheet}!{first}"
-            else:
-                ref = (f"{get_column_letter(c0 + cols)}{r0 + rows}:"
-                       f"{get_column_letter(c0 + cols + width - 1)}{r0 + rows + height - 1}")
-            if "!" not in ref:
-                ref = ref if a_sheet.lower() == sheet.lower() else f"{a_sheet}!{ref}"
-            text = text[:start] + ref + text[end:]
-            done += 1
-        formula.formula = text
-    return done
+                self._pipes[key] = None
+        return self._pipes[key]
+
+    def cell_range(self, address, value):
+        """A one-cell `Ranges` pinned to `value`, for feeding a compiled pipe.
+
+        A range built from pinned cells is assembled cell by cell, and since
+        formulas 1.3.4 that assembler requires every input to carry `.values`;
+        a bare number raises `AttributeError: 'float' object has no attribute
+        'values'`.
+        """
+        return _Ranges().push(self.node(address), float(value))
 
 
 # ---------------------------------------------------------------------------
-# 4. Solver metadata
+# 3. Solver metadata
 # ---------------------------------------------------------------------------
 
 OBJ_KEYS = ("solver_opt", "solver_obj", "solver_obj_cell", "solver_set_cell")
@@ -402,159 +557,86 @@ def parse_solver(wb, sheet=None):
 
 
 # ---------------------------------------------------------------------------
-# 5. Dependency-ordered evaluation
+# 4. Evaluation at a trial point
 # ---------------------------------------------------------------------------
 
 class ModelEval:
-    """Evaluate a set of cells once per trial point, in dependency order."""
+    """Evaluate the objective and constraint cells at one trial point."""
 
-    def __init__(self, evaluator, model, roots, decisions=()):
-        self.ev, self.model = evaluator, model
-        self.decisions = set(decisions)      # decision cells are never recomputed
-        self.order = self._order(roots)
-        self.formula_cells = [a for a in self.order
-                              if self.model.cells.get(a) is not None
-                              and self.model.cells[a].formula is not None
-                              and a not in self.decisions]
-
-    def _deps(self, address):
-        cell = self.model.cells.get(address)
-        formula = cell.formula if cell is not None else None
-        if formula is None:
-            return []
-        deps = []
-        for term in formula.terms:
-            if term in self.model.ranges:
-                deps.extend(c for row in self.model.ranges[term].cells for c in row)
-            else:
-                deps.append(term)
-        return deps
-
-    def _order(self, roots):
-        seen, order, stack = set(), [], [(r, False) for r in reversed(roots)]
-        while stack:
-            address, done = stack.pop()
-            if done:
-                order.append(address)
-                continue
-            if address in seen:
-                continue
-            seen.add(address)
-            stack.append((address, True))
-            for dep in reversed(self._deps(address)):
-                if dep not in seen:
-                    stack.append((dep, False))
-        return order
+    def __init__(self, workbook, roots, decisions=()):
+        self.book = workbook
+        self.roots = list(dict.fromkeys(roots))
+        self.decisions = list(dict.fromkeys(decisions))
+        self.current = {}
+        self.start_values = {}
+        # A compiled pipe is ~10x faster than calculate() and is built once for
+        # the fixed set of decision cells / outputs this run needs.
+        self.pipe = workbook.function(self.decisions, self.roots) \
+            if self.decisions else None
+        self._pin = None       # how the pipe wants its pinned values
 
     def prime(self):
-        """One pass with *every* formula active, decision cells included.
+        """Evaluate the workbook as saved, decision cells included.
 
         Decision cells are allowed to carry a formula (e.g. =MIN(B25,B35)) so
         that the workbook itself supplies their starting value; afterwards they
         are frozen and only `run()` writes to them.
         """
-        for address in self.order:
-            cell = self.model.cells.get(address)
-            if cell is None or cell.formula is None:
-                continue
-            cell.formula.evaluate = True
-            self.ev.evaluate(address)
-            cell.formula.evaluate = False
+        self.start_values = self.book.values({}, self.roots + self.decisions)
 
     def number(self, address, default=0.0):
-        """Current numeric value of a model cell."""
-        cell = self.model.cells.get(address)
-        value = cell.value if cell is not None else None
-        if isinstance(value, func_xltypes.ExcelType):
-            value = value.value
-        if isinstance(value, bool):
-            return float(value)
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            try:
-                return float(value)
-            except ValueError:
-                pass
-        return default
+        """Numeric value of a cell in the workbook as saved."""
+        return self.start_values.get(address, default)
 
     def run(self, x=None, variables=()):
-        if x is not None:
-            for cell, value in zip(variables, x):
-                self.model.set_cell_value(cell, float(value))
-        for address in self.formula_cells:
-            formula = self.model.cells[address].formula
-            formula.evaluate = True          # recompute this cell ...
-            self.ev.evaluate(address)        # ... its inputs are up to date
-            formula.evaluate = False         # later lookups use the cached value
+        """One formulas pass with the decision cells pinned to `x`."""
+        if x is not None and self.pipe is not None and len(x) == len(self.decisions):
+            # formulas 1.3.4 wants a Ranges per pinned cell (a range built from
+            # pinned cells is assembled cell by cell and the assembler reads
+            # `value.values`); 1.3.3 and older take the bare numbers.
+            styles = [self._pin] if self._pin else ["ranges", "numbers"]
+            for style in styles:
+                try:
+                    if style == "ranges":
+                        args = [self.book.cell_range(a, v)
+                                for a, v in zip(self.decisions, x)]
+                    else:
+                        args = [float(v) for v in x]
+                    result = self.pipe(*args)
+                    if len(self.roots) == 1 and not isinstance(result, (list, tuple)):
+                        result = [result]      # a single output is returned bare
+                    self.current = dict(zip(self.roots, map(_scalar, result)))
+                    self._pin = style
+                    return
+                except Exception:          # noqa: BLE001 - try the next form
+                    continue
+            print("  (compiled pipe unusable on this formulas build; "
+                  "falling back to calculate())")
+            self.pipe, self._pin = None, False
+        pinned = {} if x is None else dict(zip(variables, x))
+        self.current = self.book.values(pinned, self.roots)
 
     def value(self, address):
-        value = self.model.cells[address].value
-        if isinstance(value, func_xltypes.ExcelType):
-            return float(value.value)
-        return float(value)
+        return float(self.current[address])
 
 
 # ---------------------------------------------------------------------------
-# 6. Solve
+# 5. Solve
 # ---------------------------------------------------------------------------
 
-def _cell_values(path):
-    wb = openpyxl.load_workbook(path, data_only=True)
-    return {(ws.title.upper(), c.coordinate.upper()): c.value
-            for ws in wb.worksheets for row in ws.iter_rows() for c in row
-            if c.value is not None}
+def _formula_text(wb, roots):
+    """Formulas on the sheets the model touches (for the smoothness test)."""
+    out = []
+    for name in {a.split("!", 1)[0] for a in roots}:
+        for row in wb[name].iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    out.append(cell.value.upper())
+    return " ".join(out)
 
 
-def _sheet_name_maps(book):
-    """{sheet: {name: address}} honouring Excel's local-shadows-global scoping."""
-    ref_re = re.compile(r"^(?:'[^']+'|[^'!]+)!\$?[A-Z]{1,3}\$?\d+"
-                        r"(?::\$?[A-Z]{1,3}\$?\d+)?$")
-
-    def clean(defn):
-        value = (defn.value or "").strip()
-        if defn.hidden is not None or not value or value == "#REF!":
-            return None
-        value = value.replace("$", "")
-        # Named constants / formulas must not be textually substituted.
-        return value if ref_re.match(value) else None
-
-    glob = {}
-    for name, defn in book.defined_names.items():
-        value = clean(defn)
-        if value is not None:
-            glob[name] = value
-
-    maps = {}
-    for ws in book.worksheets:
-        local = dict(glob)
-        try:
-            items = list(ws.defined_names.items())
-        except AttributeError:                         # very old openpyxl
-            items = []
-        for name, defn in items:
-            value = clean(defn)
-            if value is not None:
-                local[name] = value
-        maps[ws.title] = local
-    return maps
-
-
-def _build_model(path):
-    compiler = ModelCompiler()
-    archive = _Reader(str(path))
-    archive.read()
-    compiler.parse_archive(archive)
-    model = compiler.model
-    model.sheet_name_maps = _sheet_name_maps(archive.book)
-    resolve_offset_formulas(model, _cell_values(path))
-    model.build_code()
-    model.ranges.clear()
-    ModelCompiler.build_ranges(compiler)
-    return model
-
-
-def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
+def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40,
+                functions=None):
     wb = openpyxl.load_workbook(path, data_only=False, keep_vba=str(path).lower().endswith(".xlsm"))
     sh, obj_cell, obj_type, obj_val, var_cells, non_neg, constraints, tol = parse_solver(wb, sheet)
     tol = max(tol, 1e-9)                       # Solver "precision" setting
@@ -562,8 +644,7 @@ def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
         constraints.append((obj_cell, 2, obj_val))
     sign = -1.0 if obj_type == 1 else 1.0  # 1=max, 2=min, 3=target
 
-    model = _build_model(path)
-    evaluator = Evaluator(model)
+    book = Workbook(path, functions)
 
     n = len(var_cells)
     lb = np.zeros(n) if non_neg else np.full(n, -np.inf)
@@ -579,7 +660,7 @@ def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
 
     roots = [obj_cell] + [lhs for lhs, _, _ in C] + \
             [rhs for _, _, rhs in C if isinstance(rhs, str)]
-    engine = ModelEval(evaluator, model, roots, decisions=var_cells)
+    engine = ModelEval(book, roots, decisions=var_cells)
     m_cons = len(C)
 
     def vals(x):
@@ -613,8 +694,13 @@ def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
         return f0, J
 
     engine.prime()
-    formula_decisions = [c for c in var_cells
-                         if model.cells.get(c) is not None and model.cells[c].formula is not None]
+
+    def has_formula(address):
+        sheet_name, coord = address.split("!", 1)
+        value = wb[sheet_name][coord.replace("$", "")].value
+        return isinstance(value, str) and value.startswith("=")
+
+    formula_decisions = [c for c in var_cells if has_formula(c)]
     if formula_decisions:
         print(f"{len(formula_decisions)} decision cell(s) carry formulas; their "
               f"current results are used as the starting point and are replaced "
@@ -623,10 +709,7 @@ def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
 
     NON_SMOOTH = ("ROUND(", "ROUNDUP(", "ROUNDDOWN(", "INT(", "TRUNC(", "IF(",
                   "MIN(", "MAX(", "ABS(", "MOD(")
-    closure_text = " ".join(str(model.cells[a].formula.formula).upper()
-                            for a in engine.order
-                            if model.cells.get(a) is not None
-                            and model.cells[a].formula is not None)
+    closure_text = _formula_text(wb, roots)
     nonsmooth = any(token in closure_text for token in NON_SMOOTH)
 
     # ---- choose the algorithm -------------------------------------------
@@ -654,21 +737,13 @@ def solve_excel(path, mode="auto", sheet=None, slp_only=False, slp_max_iter=40):
             is_linear = linear_ok and not nonsmooth
 
             if not is_linear and m_cons:
-                cons_roots = [lhs for lhs, _, _ in C] + \
-                             [rhs for _, _, rhs in C if isinstance(rhs, str)]
-                cons_text = " ".join(
-                    str(model.cells[a].formula.formula).upper()
-                    for a in ModelEval(evaluator, model, cons_roots).order
-                    if model.cells.get(a) is not None
-                    and model.cells[a].formula is not None)
-                if True:   # numeric test below; a step (INT) just linearises flat
-                    ctol = 1e-6 * max(1.0, float(np.abs(f0[1:]).max()))
-                    jtol = 1e-6 * max(1.0, float(np.abs(J[1:]).max()))
-                    cons_affine = all(
-                        np.allclose(fp[1:], f0[1:] + J[1:] @ (probe - x0),
-                                    rtol=1e-6, atol=ctol)
-                        and np.allclose(Jp[1:], J[1:], rtol=1e-6, atol=jtol)
-                        for probe, fp, Jp in probed)
+                ctol = 1e-6 * max(1.0, float(np.abs(f0[1:]).max()))
+                jtol = 1e-6 * max(1.0, float(np.abs(J[1:]).max()))
+                cons_affine = all(
+                    np.allclose(fp[1:], f0[1:] + J[1:] @ (probe - x0),
+                                rtol=1e-6, atol=ctol)
+                    and np.allclose(Jp[1:], J[1:], rtol=1e-6, atol=jtol)
+                    for probe, fp, Jp in probed)
 
     print(f"Model check: affine={is_linear} affine_constraints={cons_affine}")
 
@@ -1003,9 +1078,6 @@ def _dialog(save=False, initfile=""):
     return p
 
 
-_install_patches()
-
-
 if __name__ == "__main__":
     argv = sys.argv[1:]
     mode = "nonlinear" if "--nonlinear" in argv else "linear" if "--linear" in argv else "auto"
@@ -1019,3 +1091,4 @@ if __name__ == "__main__":
     if (sel := files[0] if files else _dialog()) and (wb := solve_excel(sel, mode, sheet, slp_only, slp_max_iter)):
         if out := _dialog(save=True, initfile=f"pysolved-{Path(sel).name}"):
             wb.save(out); print("Saved to:", out)
+    input("Press Enter key to exit...")
