@@ -2,4 +2,4 @@ This single-file stand-alone Python program can extract the model from your Exce
 
 You need to first install some packages for your Python by command:
 
-pip install openpyxl scipy xlcalculator
+pip install openpyxl scipy formulas
